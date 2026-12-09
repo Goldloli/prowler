@@ -10,6 +10,7 @@ from prowler.providers.aws.services.s3.s3_service import S3, S3Control
 from tests.providers.aws.utils import (
     AWS_ACCOUNT_NUMBER,
     AWS_REGION_US_EAST_1,
+    mocked_api_response,
     set_mocked_aws_provider,
 )
 
@@ -39,6 +40,66 @@ def mock_make_api_call(self, operation_name, kwarg):
                 }
             ]
         }
+    return orig(self, operation_name, kwarg)
+
+
+# Buckets served by mock_paginated_list_buckets, one per ListBuckets page
+FIRST_PAGE_BUCKET = "first-page-bucket"
+SECOND_PAGE_BUCKET = "second-page-bucket"
+CONTINUATION_TOKEN = "second-page"
+
+
+def mock_paginated_list_buckets(self, operation_name, kwarg):
+    """Serve two ListBuckets pages and reject an unpaginated request.
+
+    AWS rejects unpaginated ListBuckets requests for accounts with an approved
+    general purpose bucket quota above 10,000, i.e. any request that does not
+    send `MaxBuckets`.
+    """
+    if operation_name == "ListBuckets":
+        if "MaxBuckets" not in kwarg:
+            raise botocore.exceptions.ClientError(
+                {
+                    "Error": {
+                        "Code": "AccessDenied",
+                        "Message": "Unpaginated ListBuckets requests are rejected for "
+                        "accounts with a general purpose bucket quota above 10,000.",
+                    }
+                },
+                "ListBuckets",
+            )
+        if kwarg.get("ContinuationToken") == CONTINUATION_TOKEN:
+            return mocked_api_response(
+                "s3",
+                "ListBuckets",
+                {
+                    "Buckets": [
+                        {
+                            "Name": SECOND_PAGE_BUCKET,
+                            "CreationDate": "2026-01-01T00:00:00+00:00",
+                        }
+                    ],
+                    "Owner": {"ID": AWS_ACCOUNT_NUMBER},
+                },
+            )
+        if "ContinuationToken" in kwarg:
+            raise AssertionError(
+                f"Unexpected continuation token: {kwarg['ContinuationToken']}"
+            )
+        return mocked_api_response(
+            "s3",
+            "ListBuckets",
+            {
+                "Buckets": [
+                    {
+                        "Name": FIRST_PAGE_BUCKET,
+                        "CreationDate": "2026-01-01T00:00:00+00:00",
+                    }
+                ],
+                "Owner": {"ID": AWS_ACCOUNT_NUMBER},
+                "ContinuationToken": CONTINUATION_TOKEN,
+            },
+        )
     return orig(self, operation_name, kwarg)
 
 
@@ -94,6 +155,29 @@ class Test_S3_Service:
         assert s3.buckets[bucket_arn].name == bucket_name
         assert s3.buckets[bucket_arn].region == AWS_REGION_US_EAST_1
         assert not s3.buckets[bucket_arn].object_lock
+
+    # Test S3 List Buckets paginates: AWS rejects unpaginated ListBuckets requests
+    # for accounts with an approved general purpose bucket quota above 10,000
+    @mock_aws
+    @patch("botocore.client.BaseClient._make_api_call", new=mock_paginated_list_buckets)
+    def test_list_buckets_paginated(self):
+        # Both buckets exist in moto so the per-bucket lookups succeed; ListBuckets
+        # itself is stubbed to answer in two pages
+        s3_client = client("s3", region_name=AWS_REGION_US_EAST_1)
+        s3_client.create_bucket(Bucket=FIRST_PAGE_BUCKET)
+        s3_client.create_bucket(Bucket=SECOND_PAGE_BUCKET)
+
+        aws_provider = set_mocked_aws_provider([AWS_REGION_US_EAST_1])
+        s3 = S3(aws_provider)
+
+        assert sorted(bucket.name for bucket in s3.buckets.values()) == [
+            FIRST_PAGE_BUCKET,
+            SECOND_PAGE_BUCKET,
+        ]
+        assert s3.audited_canonical_id == AWS_ACCOUNT_NUMBER
+        assert all(
+            bucket.region == AWS_REGION_US_EAST_1 for bucket in s3.buckets.values()
+        )
 
     # Test S3 Get Bucket Versioning
     @mock_aws

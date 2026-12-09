@@ -44,9 +44,18 @@ class S3(AWSService):
     def _list_buckets(self, provider):
         logger.info("S3 - Listing buckets...")
         try:
-            list_buckets = self.client.list_buckets()
-            self.audited_canonical_id = list_buckets["Owner"]["ID"]
-            for bucket in list_buckets["Buckets"]:
+            # ListBuckets must be paginated: AWS rejects unpaginated requests for
+            # accounts with an approved general purpose bucket quota above 10,000,
+            # so every page asks for MaxBuckets and follows the continuation token
+            buckets = []
+            list_buckets_paginator = self.client.get_paginator("list_buckets")
+            for page in list_buckets_paginator.paginate(
+                PaginationConfig={"PageSize": 10000}
+            ):
+                if page.get("Owner") and not self.audited_canonical_id:
+                    self.audited_canonical_id = page["Owner"]["ID"]
+                buckets.extend(page["Buckets"])
+            for bucket in buckets:
                 try:
                     bucket_region = self.client.get_bucket_location(
                         Bucket=bucket["Name"]
